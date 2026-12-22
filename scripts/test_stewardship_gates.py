@@ -306,10 +306,13 @@ badge-lint #208 spam). Do not revive
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -802,6 +805,53 @@ def assert_pass_script(script_path: Path, cwd: Path) -> None:
         raise AssertionError(
             f"{script_path.name} unexpectedly failed\n{proc.stdout}{proc.stderr}"
         )
+
+
+def _self_test_worker_count() -> int:
+    """Parallel workers for independent fixture cases.
+
+    The suite copies gate scripts into TemporaryDirectory trees and shells out
+    once per case. Sequential execution sits against the pinned 15-minute
+    stewardship job timeout; workers keep every case and only overlap the
+    isolated subprocess work. STEWARDSHIP_TEST_WORKERS=1 restores serial order.
+    """
+    raw = os.environ.get("STEWARDSHIP_TEST_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+    cpu = os.cpu_count() or 1
+    return max(1, min(8, cpu))
+
+
+def _run_named_self_test(name: str) -> str:
+    fn = globals().get(name)
+    if fn is None:
+        raise AssertionError(f"missing self-test {name}")
+    fn()
+    return name
+
+
+def _run_self_tests(tests: list) -> None:
+    workers = _self_test_worker_count()
+    if workers == 1 or len(tests) <= 1:
+        for test in tests:
+            test()
+        return
+
+    names = [test.__name__ for test in tests]
+    # fork keeps this file runnable as __main__ without re-import pickling issues
+    ctx = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+        futures = [pool.submit(_run_named_self_test, name) for name in names]
+        try:
+            for fut in as_completed(futures):
+                fut.result()
+        except Exception:
+            for fut in futures:
+                fut.cancel()
+            raise
 
 
 # --- Badge fixtures ---------------------------------------------------------
@@ -106392,8 +106442,7 @@ def main() -> int:
     try:
         for script in GATE_SCRIPTS:
             assert_pass_live(script)
-        for test in tests:
-            test()
+        _run_self_tests(tests)
     except AssertionError as exc:
         print(f"Stewardship self-test FAILED: {exc}", file=sys.stderr)
         return 1
